@@ -117,9 +117,9 @@ FAST=0
 LIMITE_PROC=${STATS_MAX_PROC:-300}
 LIMITE_CONX=${STATS_MAX_CONN:-200}
 MAX_SVC_PORTS=${STATS_MAX_SVC_PORTS:-12}
-case "$LIMITE_PROC" in ''|*[!0-9]*) LIMITE_PROC=300;; esac
-case "$LIMITE_CONX" in ''|*[!0-9]*) LIMITE_CONX=200;; esac
-case "$MAX_SVC_PORTS" in ''|*[!0-9]*) MAX_SVC_PORTS=12;; esac
+case "$LIMITE_PROC" in ''|*[!0-9]*) LIMITE_PROC=300;; *) LIMITE_PROC=$((10#$LIMITE_PROC));; esac
+case "$LIMITE_CONX" in ''|*[!0-9]*) LIMITE_CONX=200;; *) LIMITE_CONX=$((10#$LIMITE_CONX));; esac
+case "$MAX_SVC_PORTS" in ''|*[!0-9]*) MAX_SVC_PORTS=12;; *) MAX_SVC_PORTS=$((10#$MAX_SVC_PORTS));; esac
 
 log_debug() { [ "$VERBOSE" -eq 1 ] && echo "[DEBUG] $*" >&2; }
 
@@ -143,7 +143,7 @@ strip_ansi() {
   for code in '[0m' '[1m' '[0;32m' '[0;31m' '[0;34m' '[0;37m'; do
     s=${s//"$e$code"/}
   done
-  printf '%s' "$s"
+  STRIPPED=$s
 }
 
 # --- Ancho visible y limites de caracter ---------------------------------------
@@ -165,15 +165,17 @@ fi
 
 # Longitud VISIBLE (caracteres, no bytes) de $1, sin color y con los bloques contados
 # como uno. En modo bytes se descuentan los bytes de continuacion UTF-8.
+# Deja el resultado en VIS_LEN (sin subshell: vis_len se llama en el camino caliente).
 vis_len() {
   local s i len j n=0 cb
-  s=$(strip_ansi "$1")
+  strip_ansi "$1"
+  s=$STRIPPED
   s="${s//█/X}"
   s="${s//░/X}"
   s="${s//─/X}"
   s="${s//│/X}"
   if [ "$BYTE_MODE" -eq 0 ]; then
-    printf '%d' "${#s}"
+    VIS_LEN=${#s}
     return
   fi
   len=${#s}
@@ -190,7 +192,7 @@ vis_len() {
     i=$j
     n=$((n + 1))
   done
-  printf '%d' "$n"
+  VIS_LEN=$n
 }
 
 # Retrocede $2 hasta el inicio de un caracter en $1 (evita partir uno al cortar).
@@ -246,13 +248,18 @@ while [[ "$#" -gt 0 ]]; do
     shift
     ;;
   -w | --width)
-    if [[ "$2" =~ ^[0-9]+$ ]] && [ "$2" -ge 40 ] && [ "$2" -le 200 ]; then
-      WIDTH="$2"
-      shift 2
-    else
-      echo "$L_ERR_WIDTH" >&2
-      exit 1
+    if [[ "$2" =~ ^[0-9]+$ ]]; then
+      # bash y printf interpretan 040 como octal (y 0080 revienta): normalizar a decimal.
+      _w=${2#"${2%%[!0]*}"}
+      _w=${_w:-0}
+      if [ "${#_w}" -le 3 ] && [ "$_w" -ge 40 ] && [ "$_w" -le 200 ]; then
+        WIDTH=$_w
+        shift 2
+        continue
+      fi
     fi
+    echo "$L_ERR_WIDTH" >&2
+    exit 1
     ;;
   -h | --help) usage ;;
   *)
@@ -358,7 +365,22 @@ detect_install_date() {
   fi
   local rpm_date=""
   if command -v rpm >/dev/null 2>&1; then
-    rpm_date=$(LC_ALL=C rpm -q --qf '%{INSTALLTIME:date}\n' basesystem 2>/dev/null | awk '{print $4"-"$3"-"$2}' | sed 's/Jan/01/;s/Feb/02/;s/Mar/03/;s/Apr/04/;s/May/05/;s/Jun/06/;s/Jul/07/;s/Aug/08/;s/Sep/09/;s/Oct/10/;s/Nov/11/;s/Dec/12/')
+    rpm_date=$(LC_ALL=C rpm -q --qf '%{INSTALLTIME:date}\n' basesystem 2>/dev/null | awk '
+      BEGIN {
+        m["Jan"]="01"; m["Feb"]="02"; m["Mar"]="03"; m["Apr"]="04";
+        m["May"]="05"; m["Jun"]="06"; m["Jul"]="07"; m["Aug"]="08";
+        m["Sep"]="09"; m["Oct"]="10"; m["Nov"]="11"; m["Dec"]="12";
+      }
+      {
+        # rpm puede devolver "Wed Mar  4 12:38:46 2015" o "Wed 04 Mar 2015 12:38:46".
+        # Aceptar ambos formatos; el parser anterior solo entendia el segundo.
+        if ($2 in m) { day=$3; mon=m[$2]; year=$5 }
+        else if ($3 in m) { day=$2; mon=m[$3]; year=$4 }
+        else next
+        if (year !~ /^[0-9]+$/ || day !~ /^[0-9]+$/) next
+        printf "%04d-%s-%02d\n", year, mon, day
+        exit
+      }')
   fi
   if [ -n "$rpm_date" ]; then
     echo "$rpm_date"
@@ -437,6 +459,7 @@ collect_memory_info() {
       /^Cached:/ {c=$2}
       END {
         if (a == "") a = int((f*1024 + b + c)/1024)
+        if (t != "" && a > t) a = t
         if (t != "") printf "%d %d %d %d", t, t - a, a, f
       }' /proc/meminfo 2>/dev/null)"
   fi
@@ -561,23 +584,19 @@ collect_data() {
   CPU_1=$(head -n1 /proc/stat)
   STATS_TMPDIR=$(mktemp -d 2>/dev/null || { mkdir -p "/tmp/stats.$$" && printf '%s' "/tmp/stats.$$"; })
   _stats_cleanup() {
+    trap - EXIT INT TERM
     rm -rf "$STATS_TMPDIR" 2>/dev/null
     if [ "$JSON" -eq 0 ] && [ "$ANSIBLE" -eq 0 ]; then
       [ -t 1 ] && tput cnorm 2>/dev/null
     fi
   }
-  trap '_stats_cleanup' EXIT INT TERM
+  trap '_stats_cleanup' EXIT
+  trap '_stats_cleanup; exit 130' INT
+  trap '_stats_cleanup; exit 143' TERM
 
   TOMCAT_HOME=""
   CATALINA_JAR=""
-  if [ "$FAST" -eq 0 ]; then
-    TOMCAT_HOME=$(ps -eo args 2>/dev/null | sed -n 's/.*Dcatalina\.\(home\|base\)=\([^ ]*\).*/\2/p' | head -n1)
-  fi
   export TOMCAT_HOME CATALINA_JAR
-  if [ -n "$TOMCAT_HOME" ] && [ -d "$TOMCAT_HOME" ]; then
-    [ -f "$TOMCAT_HOME/lib/catalina.jar" ] && CATALINA_JAR="$TOMCAT_HOME/lib/catalina.jar"
-    export CATALINA_JAR
-  fi
 
   {
     if command -v ss >/dev/null 2>&1; then
@@ -586,7 +605,11 @@ collect_data() {
         NR>1 {
             n=split($5, a, ":"); port=a[n];
             name="unknown";
-            if (index($0, "\"") > 0) { tmp=$0; sub(/^[^"]*"/, "", tmp); sub(/".*$/, "", tmp); if (tmp != "") name=tmp; }
+            # Con -p, un socket compartido lista varios procesos: users:(("nginx",pid=1,...),("nginx",pid=2,...)).
+            # Tomar solo el primer nombre entre comillas; el rango anterior (primera..ultima) los pegaba todos.
+            tmp="";
+            if (match($0, /"[^"]*"/)) tmp=substr($0, RSTART+1, RLENGTH-2);
+            if (tmp != "") name=tmp;
             else if (port in svc_map) name=svc_map[port];
 
             if (!((name "_" port) in seen)) {
@@ -629,6 +652,7 @@ collect_data() {
       : >"$STATS_TMPDIR/services_new"
       : >"$STATS_TMPDIR/service_versions"
       _svc_idx=0
+      _tomcat_checked=0
       while IFS= read -r line; do
         [ -z "$line" ] && continue
         svc_name="${line%%:*}"
@@ -637,6 +661,16 @@ collect_data() {
 
         _final_name="$svc_name"
         if [ "$svc_name" = "java" ]; then
+          if [ "$_tomcat_checked" -eq 0 ]; then
+            # Solo escanear ps si hay un listener java; antes se hacia en cada corrida.
+            _tomcat_checked=1
+            TOMCAT_HOME=$(ps -eo args 2>/dev/null | sed -n 's/.*Dcatalina\.\(home\|base\)=\([^ ]*\).*/\2/p' | head -n1)
+            CATALINA_JAR=""
+            if [ -n "$TOMCAT_HOME" ] && [ -d "$TOMCAT_HOME" ] && [ -f "$TOMCAT_HOME/lib/catalina.jar" ]; then
+              CATALINA_JAR="$TOMCAT_HOME/lib/catalina.jar"
+            fi
+            export TOMCAT_HOME CATALINA_JAR
+          fi
           if [ -n "$TOMCAT_HOME" ] || command -v tomcat >/dev/null 2>&1; then
             _final_name="Tomcat"
           fi
@@ -725,7 +759,8 @@ draw_line() {
       [ "$avail" -lt 20 ] && avail=20
     fi
     local len
-    len=$(vis_len "$cur")
+    vis_len "$cur"
+    len=$VIS_LEN
     if [ "$len" -le "$avail" ]; then
       local out="${prefix}${cur}"
       local padding=$((target_visible - len - ${#prefix}))
@@ -797,7 +832,8 @@ draw_line() {
     if [ "$last_space_raw" -gt 0 ] && [ "$last_space_raw" -lt "$cut_raw" ]; then
       local tail_seg="${cur:$((last_space_raw + 1)):$((cut_raw - last_space_raw - 1))}"
       local tail_clean
-      tail_clean=$(strip_ansi "$tail_seg")
+      strip_ansi "$tail_seg"
+      tail_clean=$STRIPPED
       case "$tail_clean" in
         *" "*)
           use_space=1
@@ -805,7 +841,8 @@ draw_line() {
         *)
           local word_seg="${cur:$((last_space_raw + 1))}"
           local word_clean
-          word_clean=$(strip_ansi "$word_seg")
+          strip_ansi "$word_seg"
+          word_clean=$STRIPPED
           word_clean="${word_clean%% *}"
           local cont_avail=$((target_visible - 2))
           if [ "${#word_clean}" -le "$cont_avail" ]; then
@@ -833,7 +870,8 @@ draw_line() {
       rest_text="${last_code}${rest_text}"
     fi
     local len_c
-    len_c=$(vis_len "$chunk")
+    vis_len "$chunk"
+    len_c=$VIS_LEN
     local out_c="${prefix}${chunk}"
     local pad_c=$((target_visible - len_c - ${#prefix}))
     [ "$pad_c" -lt 0 ] && pad_c=0
@@ -885,7 +923,8 @@ get_distro_ver() {
 pad_label() {  local text="$1"
   local width="$2"
   local len
-  len=$(vis_len "$text")
+  vis_len "$text"
+  len=$VIS_LEN
 
   local pad=$((width - len))
   [ "$pad" -lt 0 ] && pad=0
@@ -940,7 +979,8 @@ render_dashboard() {
   while read -r d; do
     [ -z "$d" ] && continue
     IFS=: read -r mount perc total free <<<"$d"
-    if [ "$(vis_len "$mount")" -gt 25 ]; then
+    vis_len "$mount"
+    if [ "$VIS_LEN" -gt 25 ]; then
       local _mh _mt
       _mh=$(char_start "$mount" 11)
       _mt=$(char_start "$mount" $((${#mount} - 11)))
@@ -958,7 +998,8 @@ render_dashboard() {
     [ -z "$s" ] && continue
     IFS=: read -r name ports <<<"$s"
     local name_vis_len
-    name_vis_len=$(vis_len "$name")
+    vis_len "$name"
+    name_vis_len=$VIS_LEN
     local padding_count=$((svc_name_col - name_vis_len))
     # nombre mas largo que la columna: al menos 1 espacio, nunca pegar nombre y puertos
     [ "$padding_count" -lt 1 ] && padding_count=1
@@ -966,8 +1007,7 @@ render_dashboard() {
     local padding_spaces
     printf -v padding_spaces '%*s' "$padding_count" ''
     local prefix="  $name_colored$padding_spaces"
-    local prefix_vis=$((svc_indent + name_vis_len))
-    [ "$name_vis_len" -lt "$svc_name_col" ] && prefix_vis=$((svc_indent + svc_name_col))
+    local prefix_vis=$((svc_indent + name_vis_len + padding_count))
 
     local current_line="$prefix"
     local current_vis=$prefix_vis
@@ -994,7 +1034,7 @@ render_dashboard() {
       if [ $((current_vis + add_len)) -gt $((WIDTH - 4)) ]; then
         draw_line "$current_line"
         current_line="${svc_cont_pad}${port_trimmed}"
-        current_vis=$((prefix_vis + ${#port_trimmed}))
+        current_vis=$((svc_indent + svc_name_col + ${#port_trimmed}))
       elif [[ "$current_line" == "$prefix" ]] || [[ "$current_line" =~ ^[[:space:]]+$ ]]; then
         current_line+="$port_trimmed"
         current_vis=$((current_vis + ${#port_trimmed}))
@@ -1028,20 +1068,23 @@ render_dashboard() {
     local v_val="${v_pair#*:}"
 
     local v_str="${VERDE}$v_name${NC}:${BLANCO}$v_val${NC}"
-    local v_len=$(( $(vis_len "$v_name") + $(vis_len "$v_val") + 1 ))
+    local v_name_len v_val_len
+    vis_len "$v_name"
+    v_name_len=$VIS_LEN
+    vis_len "$v_val"
+    v_val_len=$VIS_LEN
+    local v_len=$((v_name_len + v_val_len + 1))
 
-    if [ $((current_ver_vis + v_len + 2)) -gt $((WIDTH - 4)) ]; then
+    if [ "$current_ver_line" = "  " ]; then
+      current_ver_line+="$v_str"
+      current_ver_vis=$((current_ver_vis + v_len))
+    elif [ $((current_ver_vis + v_len + 2)) -gt $((WIDTH - 4)) ]; then
       draw_line "$current_ver_line"
       current_ver_line="  $v_str"
       current_ver_vis=$((2 + v_len))
     else
-      if [ "$current_ver_line" = "  " ]; then
-        current_ver_line+="$v_str"
-        current_ver_vis=$((current_ver_vis + v_len))
-      else
-        current_ver_line+="${BLANCO}, ${NC}$v_str"
-        current_ver_vis=$((current_ver_vis + v_len + 2))
-      fi
+      current_ver_line+="${BLANCO}, ${NC}$v_str"
+      current_ver_vis=$((current_ver_vis + v_len + 2))
     fi
   done
   [ -n "$current_ver_line" ] && draw_line "$current_ver_line"
@@ -1089,7 +1132,17 @@ json_num() {
 }
 
 json_escape() {
-  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g; s/\n/\\n/g'
+  # Sin sed: un proceso por campo era caro y no escapaba saltos de linea reales.
+  local s="${1-}"
+  s=${s//\\/\\\\}
+  s=${s//\"/\\\"}
+  s=${s//$'\t'/\\t}
+  s=${s//$'\r'/\\r}
+  s=${s//$'\n'/\\n}
+  s=${s//$'\b'/\\b}
+  s=${s//$'\f'/\\f}
+  s=${s//$'\v'/\\u000b}
+  printf '%s' "$s"
 }
 
 output_json() {
